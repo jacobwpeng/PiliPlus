@@ -87,6 +87,7 @@ class DynamicPanel extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
               child: authorWidget,
             ),
+            if (item.promoHits case final hits?) _buildPromo(theme, hits),
             if (item.modules.moduleDispute case final moduleDispute?)
               _buildDispute(theme, moduleDispute),
             ...dynContent(
@@ -252,6 +253,16 @@ class DynamicPanel extends StatelessWidget {
       ),
     );
   }
+
+  Widget _buildPromo(ThemeData theme, Set<String> hits) => Padding(
+    padding: const .fromLTRB(12, 0, 12, 6),
+    child: Text(
+      '疑似推广：${hits.take(3).join('、')}',
+      maxLines: 1,
+      overflow: .ellipsis,
+      style: TextStyle(fontSize: 12, color: theme.colorScheme.error),
+    ),
+  );
 
   Widget _buildDispute(ThemeData theme, ModuleDispute moduleDispute) {
     final child = Container(

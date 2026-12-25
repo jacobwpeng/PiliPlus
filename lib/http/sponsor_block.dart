@@ -1,16 +1,20 @@
-import 'dart:convert' show jsonEncode;
+import 'dart:convert' show jsonDecode, jsonEncode, utf8;
 
 import 'package:PiliPlus/build_config.dart';
 import 'package:PiliPlus/common/constants.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/sponsor_block_api.dart';
+import 'package:PiliPlus/http/sponsor_block_router.dart';
 import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
+import 'package:PiliPlus/models_new/sponsor_block/block_server.dart';
+import 'package:PiliPlus/models_new/sponsor_block/port_video.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/models_new/sponsor_block/user_info.dart';
 import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
 import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
 
@@ -53,16 +57,77 @@ abstract final class SponsorBlock {
     return Error(statusMessage, code: res.statusCode);
   }
 
-  static String _api(String api) => '$_blockServer/api/$api';
+  static String _api(String api, [String? server]) =>
+      '${server ?? ServerRouter.normalize(_blockServer)}/api/$api';
 
+  static final router = ServerRouter();
+
+  /// 换服务器前最多等多久
+  static const _tryTimeout = Duration(seconds: 6);
+
+  /// 读取。主服务器连不上时依次试备用服务器
   static Future<Response> _get(
     String api, {
     Map<String, dynamic>? queryParameters,
-  }) => Request().get(
-    _api(api),
-    queryParameters: queryParameters,
-    options: _options,
+  }) async {
+    final mirrors = Pref.blockMirrors;
+    if (mirrors.isEmpty) {
+      return Request().get(
+        _api(api),
+        queryParameters: queryParameters,
+        options: _options,
+      );
+    }
+    final servers = router.candidates([
+      _blockServer,
+      ...mirrors,
+    ], DateTime.now());
+    late Response res;
+    for (final server in servers) {
+      res = await Request().get(
+        _api(api, server),
+        queryParameters: queryParameters,
+        options: _options.copyWith(receiveTimeout: _tryTimeout),
+      );
+      if (!ServerRouter.shouldRetry(res.statusCode)) {
+        router.onSuccess(server);
+        return res;
+      }
+      router.onFailed(server, DateTime.now());
+    }
+    return res;
+  }
+
+  /// 只把视频号 SHA-256 的前 4 位发给服务器，服务器返回这一组里所有视频的数据，
+  /// 它不知道看的是哪一个
+  static String hashPrefix(String bvid) =>
+      sha256.convert(utf8.encode(bvid)).toString().substring(0, 4);
+
+  static final _segmentCache = ExpiringCache<List>(
+    maxAge: const Duration(minutes: 5),
+    maxSize: 30,
   );
+
+  static final _labelCache = ExpiringCache<Map<String, String>>(
+    maxAge: const Duration(minutes: 30),
+    maxSize: 500,
+  );
+
+  /// 下次重新向服务器查这个视频
+  static void invalidate(String bvid) {
+    final prefix = hashPrefix(bvid);
+    _segmentCache.remove(prefix);
+    _labelCache.remove(prefix);
+  }
+
+  static void clearCache() {
+    _segmentCache.clear();
+    _labelCache.clear();
+    router.reset();
+  }
+
+  static Object? _json(Object? data) =>
+      data is String ? jsonDecode(data) : data;
 
   static Future<Response> _post(
     String api, {
@@ -79,15 +144,87 @@ abstract final class SponsorBlock {
     required String bvid,
     required int cid,
   }) async {
-    final res = await _get(
-      SponsorBlockApi.skipSegments,
-      queryParameters: {'videoID': bvid, 'cid': cid},
-    );
+    final prefix = hashPrefix(bvid);
+    Response? res;
+    final videos = await _segmentCache.get(prefix, () async {
+      res = await _get('${SponsorBlockApi.skipSegments}/$prefix');
+      if (res!.statusCode == 404) return const [];
+      return res!.statusCode == 200 ? _json(res!.data) as List? : null;
+    });
+    if (videos == null) {
+      return res == null ? const Error('请求失败') : _getErrMsg(res!);
+    }
+    return Success(parseHashSegments(videos, bvid: bvid, cid: cid));
+  }
 
-    if (res.statusCode == 200) {
-      if (res.data case final List list) {
-        return Success(list.map((i) => SegmentItemModel.fromJson(i)).toList());
+  /// 从同一组视频里挑出 [bvid] 这一 P 的片段
+  static List<SegmentItemModel> parseHashSegments(
+    List videos, {
+    required String bvid,
+    required int cid,
+  }) {
+    final cidStr = cid.toString();
+    return [
+      for (final video in videos)
+        if (video is Map && video['videoID'] == bvid)
+          for (final e in video['segments'] as List)
+            // 没有 cid 的是旧数据，适用于整个视频
+            if (e['cid'] == null ||
+                e['cid'].toString().isEmpty ||
+                e['cid'].toString() == cidStr)
+              SegmentItemModel.fromJson(e),
+    ];
+  }
+
+  /// 整个视频的标签，没有时返回 null
+  static Future<SegmentType?> getVideoLabel(String bvid) async {
+    final prefix = hashPrefix(bvid);
+    final labels = await _labelCache.get(prefix, () async {
+      final res = await _get('${SponsorBlockApi.videoLabels}/$prefix');
+      if (res.statusCode == 404) return const {};
+      return res.statusCode == 200
+          ? parseVideoLabels(_json(res.data) as List? ?? const [])
+          : null;
+    });
+    return switch (labels?[bvid]) {
+      final category? => SegmentType.tryParse(category),
+      _ => null,
+    };
+  }
+
+  /// 一个视频可能有几条标签，只留一条；有别的标签时不显示 AIGC
+  static Map<String, String> parseVideoLabels(List videos) {
+    final res = <String, String>{};
+    for (final video in videos) {
+      if (video case {
+        'videoID': final String bvid,
+        'segments': final List segments,
+      }) {
+        for (final e in segments) {
+          if (e
+              case {
+                'category': final String category,
+              }
+              when SegmentType.tryParse(category) != null) {
+            final old = res[bvid];
+            if (old == null || SegmentType.tryParse(old) == .aigc) {
+              res[bvid] = category;
+            }
+          }
+        }
       }
+    }
+    return res;
+  }
+
+  static Future<LoadingState<List<BlockServer>>> getServerList() async {
+    final res = await Request().get(
+      SponsorBlockApi.serverList,
+      options: _options,
+    );
+    if (res.statusCode == 200) {
+      final list = BlockServer.parseList(_json(res.data));
+      if (list.isNotEmpty) return Success(list);
     }
     return _getErrMsg(res);
   }
@@ -103,7 +240,7 @@ abstract final class SponsorBlock {
       queryParameters: {
         'UUID': uuid,
         'type': ?type,
-        'category': ?category?.name,
+        'category': ?category?.apiName(.overall),
         'userID': Pref.blockUserID,
       },
     );
@@ -163,7 +300,7 @@ abstract final class SponsorBlock {
             .map(
               (item) => {
                 'segment': [item.segment.first, item.segment.second],
-                'category': item.category.name,
+                'category': item.apiCategory,
                 'actionType': item.actionType.name,
               },
             )
@@ -173,39 +310,74 @@ abstract final class SponsorBlock {
 
     if (res.statusCode == 200) {
       if (res.data case final List list) {
+        invalidate(bvid);
         return Success(list.map((i) => SegmentItemModel.fromJson(i)).toList());
       }
     }
     return _getErrMsg(res);
   }
 
-  /// {
-  ///   "bvID": string,     // B站视频BVID
-  ///   "cid": string,      // 视频CID
-  ///   "ytbID": string,    // YouTube视频ID
-  ///   "UUID": string,     // 绑定记录的UUID（不是视频中片段的UUID，是绑定记录本身的UUID）
-  ///   "votes": int,       // 绑定记录的投票数
-  ///   "locked": int,      // 绑定记录是否锁定
-  /// }
-  /// TODO: show port video info dialog
-  static Future<LoadingState<String>> getPortVideo({
+  /// 没有绑定时返回 `Success(null)`
+  static Future<LoadingState<PortVideo?>> getPortVideo({
     required String bvid,
     required int cid,
   }) async {
     final res = await _get(
-      SponsorBlockApi.portVideo,
-      queryParameters: {
-        'videoID': bvid,
-        'cid': cid.toString(),
+      '${SponsorBlockApi.portVideo}/${hashPrefix(bvid)}',
+    );
+    if (res.statusCode == 404) return const Success(null);
+    if (res.statusCode == 200) {
+      if (_json(res.data) case final List list) {
+        return Success(parsePortVideo(list, bvid: bvid, cid: cid));
+      }
+    }
+    return _getErrMsg(res);
+  }
+
+  static PortVideo? parsePortVideo(
+    List list, {
+    required String bvid,
+    required int cid,
+  }) {
+    for (final e in list) {
+      if (e is Map && e['bvID'] == bvid && e['cid'].toString() == '$cid') {
+        return PortVideo.tryParse(e);
+      }
+    }
+    return null;
+  }
+
+  /// [type] 1 为赞成，0 为反对
+  static Future<LoadingState<void>> votePortVideo({
+    required String bvid,
+    required String uuid,
+    required int type,
+  }) async {
+    final res = await _post(
+      SponsorBlockApi.votePort,
+      data: {
+        'UUID': uuid,
+        'bvID': bvid,
+        'userID': Pref.blockUserID,
+        'type': type,
       },
     );
+    return res.statusCode == 200 ? const Success(null) : _getErrMsg(res);
+  }
 
+  /// 让服务器重新从 YouTube 同步片段
+  static Future<LoadingState<void>> updatePortedSegments({
+    required String bvid,
+    required int cid,
+    required String uuid,
+  }) async {
+    final res = await _post(
+      SponsorBlockApi.updatePortedSegments,
+      data: {'videoID': bvid, 'UUID': uuid, 'cid': cid.toString()},
+    );
     if (res.statusCode == 200) {
-      if (res.data case final Map<String, dynamic> data) {
-        if (data['ytbID'] case String ytbId) {
-          return Success(ytbId);
-        }
-      }
+      invalidate(bvid);
+      return const Success(null);
     }
     return _getErrMsg(res);
   }

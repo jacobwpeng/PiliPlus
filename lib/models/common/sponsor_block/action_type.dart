@@ -7,4 +7,7 @@ enum ActionType {
 
   final String title;
   const ActionType(this.title);
+
+  /// 番剧自带的片头片尾没有这一项，按跳过处理
+  static ActionType tryParse(String? name) => values.asNameMap()[name] ?? skip;
 }

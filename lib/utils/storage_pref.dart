@@ -16,6 +16,8 @@ import 'package:PiliPlus/models/common/msg/msg_unread_type.dart';
 import 'package:PiliPlus/models/common/nav_bar_config.dart';
 import 'package:PiliPlus/models/common/rcmd_source.dart';
 import 'package:PiliPlus/models/common/reply/reply_sort_type.dart';
+import 'package:PiliPlus/models/common/sponsor_block/danmaku_skip_mode.dart';
+import 'package:PiliPlus/models/common/sponsor_block/promo_mode.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models/common/super_chat_type.dart';
@@ -41,6 +43,7 @@ import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/ios/foldable_helper.dart';
 import 'package:PiliPlus/utils/login_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
+import 'package:PiliPlus/utils/skip_rules/uploader_rule.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/utils.dart';
@@ -137,11 +140,13 @@ abstract final class Pref {
 
   static List<Color> get blockColor {
     final list = _setting.get(SettingBoxKey.blockColor) as List?;
-    if (list == null || list.length != SegmentType.values.length) {
+    if (list == null || list.length > SegmentType.values.length) {
       return SegmentType.values.map((i) => i.color).toList();
     }
     return SegmentType.values.map(
       (item) {
+        // 新增的类别不在以前保存的列表里，用默认颜色
+        if (item.index >= list.length) return item.color;
         final String e = list[item.index];
         final color = e.isNotEmpty ? int.tryParse('FF$e', radix: 16) : null;
         return color != null ? Color(color) : item.color;
@@ -361,6 +366,99 @@ abstract final class Pref {
 
   static bool get blockTrack =>
       _setting.get(SettingBoxKey.blockTrack, defaultValue: !kDebugMode);
+
+  /// 备用服务器，主服务器连不上时用来读取
+  static List<String> get blockMirrors =>
+      (_setting.get(SettingBoxKey.blockMirrors) as List?)?.fromCast<String>() ??
+      const [];
+
+  /// 静音片段真的静音；关掉后忽略这类片段
+  static bool get blockMute =>
+      _setting.get(SettingBoxKey.blockMute, defaultValue: true);
+
+  /// 用快进代替跳过
+  static bool get blockSpeedUp =>
+      _setting.get(SettingBoxKey.blockSpeedUp, defaultValue: false);
+
+  static double get blockSpeedUpRate =>
+      _setting.get(SettingBoxKey.blockSpeedUpRate, defaultValue: 4.0);
+
+  /// 跳过前提前几秒提示，0 为不提示
+  static double get blockPreviewLead =>
+      _setting.get(SettingBoxKey.blockPreviewLead, defaultValue: 0.0);
+
+  /// 跳过后显示可以撤销的卡片
+  static bool get blockUndoCard =>
+      _setting.get(SettingBoxKey.blockUndoCard, defaultValue: true);
+
+  static double get blockCardDuration =>
+      _setting.get(SettingBoxKey.blockCardDuration, defaultValue: 4.0);
+
+  /// 拖动进度到片段里时也处理
+  static bool get blockSkipOnEntry =>
+      _setting.get(SettingBoxKey.blockSkipOnEntry, defaultValue: true);
+
+  static bool get blockResumeManual =>
+      _setting.get(SettingBoxKey.blockResumeManual, defaultValue: false);
+
+  static bool get blockSpeedResumeManual =>
+      _setting.get(SettingBoxKey.blockSpeedResumeManual, defaultValue: false);
+
+  static bool get blockMusicAuto =>
+      _setting.get(SettingBoxKey.blockMusicAuto, defaultValue: false);
+
+  static bool get blockFullManual =>
+      _setting.get(SettingBoxKey.blockFullManual, defaultValue: false);
+
+  static bool get blockSound =>
+      _setting.get(SettingBoxKey.blockSound, defaultValue: false);
+
+  static List<UploaderRule> get blockUploaderRules =>
+      UploaderRule.parseList(_setting.get(SettingBoxKey.blockUploaderRules));
+
+  static bool get blockCoverLabel =>
+      _setting.get(SettingBoxKey.blockCoverLabel, defaultValue: false);
+
+  static DanmakuSkipMode get blockDmSkip =>
+      DanmakuSkipMode.values.elementAtOrNull(
+        _setting.get(SettingBoxKey.blockDmSkip, defaultValue: 0),
+      ) ??
+      .off;
+
+  static List<String> get blockHidden =>
+      (_setting.get(SettingBoxKey.blockHidden) as List?)?.fromCast<String>() ??
+      const [];
+
+  static int get blockSkipCount =>
+      _setting.get(SettingBoxKey.blockSkipCount, defaultValue: 0);
+
+  static double get blockSavedSeconds =>
+      _setting.get(SettingBoxKey.blockSavedSeconds, defaultValue: 0.0);
+
+  static PromoMode get promoDynMode =>
+      PromoMode.values.elementAtOrNull(
+        _setting.get(SettingBoxKey.promoDynMode, defaultValue: 0),
+      ) ??
+      .off;
+
+  static PromoMode get promoReplyMode =>
+      PromoMode.values.elementAtOrNull(
+        _setting.get(SettingBoxKey.promoReplyMode, defaultValue: 0),
+      ) ??
+      .off;
+
+  static List<String> get promoDisabledRules =>
+      (_setting.get(SettingBoxKey.promoDisabledRules) as List?)
+          ?.fromCast<String>() ??
+      const [];
+
+  static List<String> get promoCustomRules =>
+      (_setting.get(SettingBoxKey.promoCustomRules) as List?)
+          ?.fromCast<String>() ??
+      const [];
+
+  static int get promoThreshold =>
+      _setting.get(SettingBoxKey.promoThreshold, defaultValue: 1);
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);
@@ -825,7 +923,7 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.autoPiP, defaultValue: false);
 
   static bool get enableSponsorBlock =>
-      _setting.get(SettingBoxKey.enableSponsorBlock, defaultValue: false);
+      _setting.get(SettingBoxKey.enableSponsorBlock, defaultValue: true);
 
   static bool get enableHA =>
       _setting.get(SettingBoxKey.enableHA, defaultValue: true);

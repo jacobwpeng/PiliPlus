@@ -10,6 +10,7 @@ import 'package:PiliPlus/common/widgets/scaffold/mini_scaffold.dart';
 import 'package:PiliPlus/grpc/bilibili/app/listener/v1.pbenum.dart'
     show PlaylistSource;
 import 'package:PiliPlus/grpc/dm.dart';
+import 'package:PiliPlus/http/sponsor_block.dart';
 import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/fav.dart';
 import 'package:PiliPlus/http/init.dart';
@@ -19,7 +20,6 @@ import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/account_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
-import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/super_resolution_type.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
@@ -39,6 +39,7 @@ import 'package:PiliPlus/pages/audio/view.dart';
 import 'package:PiliPlus/pages/common/publish/publish_route.dart';
 import 'package:PiliPlus/pages/search/widgets/search_text.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/pages/sponsor_block/skip_card.dart';
 import 'package:PiliPlus/pages/video/download_panel/view.dart';
 import 'package:PiliPlus/pages/video/introduction/local/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
@@ -591,8 +592,101 @@ class VideoDetailController extends GetxController
   Future<void> onSeek(Duration duration) => plPlayerController.seekTo(duration);
 
   @override
+  bool get hasSkipCards => true;
+
+  @override
+  int? get uploaderMid {
+    if (isFileSource) return entry.ownerId ?? 0;
+    try {
+      final detail = ugcIntroCtr.videoDetail.value;
+      // 切换视频后，新的信息加载出来之前还是上一个视频的
+      return detail.bvid == bvid ? detail.owner?.mid : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? get uploaderName {
+    if (isFileSource) return entry.ownerName;
+    try {
+      return ugcIntroCtr.videoDetail.value.owner?.name;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Duration get skipPosition =>
+      Duration(milliseconds: plPlayerController.positionInMilliseconds);
+
+  @override
+  bool get skipPaused => !plPlayerController.playerStatus.isPlaying;
+
+  @override
+  bool get skipWaiting => plPlayerController.isBuffering.value;
+
+  @override
+  bool get skipCompleted => plPlayerController.playerStatus.isCompleted;
+
+  @override
+  double get skipRate => plPlayerController.playbackSpeed;
+
+  @override
+  double get skipMaxRate => plPlayerController.maxPlaybackSpeed;
+
+  @override
+  bool get skipRateBusy => plPlayerController.longPressStatus.value;
+
+  @override
+  bool get skipMuted => plPlayerController.isMuted;
+
+  @override
+  void skipSetRate(double rate) => plPlayerController.setPlaybackSpeed(rate);
+
+  @override
+  void skipSetMuted(bool muted) => plPlayerController.setMuted(muted);
+
+  Future<void> reloadSponsorBlock() {
+    SponsorBlock.invalidate(bvid);
+    return querySponsorBlock(bvid: bvid, cid: cid.value);
+  }
+
+  void _onPlayerStatus(PlayerStatus _) => onPlayingChanged();
+
+  @override
+  void listenPlaying() => plPlayerController.addStatusLister(_onPlayerStatus);
+
+  @override
+  void unlistenPlaying() =>
+      plPlayerController.removeStatusLister(_onPlayerStatus);
+
+  @override
   Widget buildItem(Object item, Animation<double> animation) {
     final theme = ThemeUtils.theme;
+    Widget card(String text) => SearchText(
+      bgColor: theme.colorScheme.secondaryContainer.withValues(
+        alpha: 0.8,
+      ),
+      textColor: theme.colorScheme.onSecondaryContainer,
+      padding: const .symmetric(horizontal: 8, vertical: 4),
+      fontSize: 14,
+      text: text,
+      onTap: (_) {
+        if (item is SkipCard) {
+          onTapCard(item);
+        } else if (item is int) {
+          try {
+            final part = ugcIntroCtr.videoDetail.value.pages![item];
+            ugcIntroCtr.onChangeEpisode(part);
+            SmartDialog.showToast('已跳至第${item + 1}P');
+          } catch (e) {
+            if (kDebugMode) debugPrint('$e');
+            SmartDialog.showToast('跳转失败');
+          }
+          removeCard(item);
+        }
+      },
+    );
     return Align(
       alignment: Alignment.centerLeft,
       child: SlideTransition(
@@ -607,36 +701,14 @@ class VideoDetailController extends GetxController
           child: GestureDetector(
             onHorizontalDragUpdate: (DragUpdateDetails details) {
               if (details.delta.dx < 0) {
-                onRemoveItem(listData.indexOf(item), item);
+                onDismissCard(item);
               }
             },
-            child: SearchText(
-              bgColor: theme.colorScheme.secondaryContainer.withValues(
-                alpha: 0.8,
-              ),
-              textColor: theme.colorScheme.onSecondaryContainer,
-              padding: const .symmetric(horizontal: 8, vertical: 4),
-              fontSize: 14,
-              text: item is SegmentModel
-                  ? '跳过: ${item.segmentType.shortTitle}'
-                  : '上次看到第${(item as int) + 1}P，点击跳转',
-              onTap: (_) {
-                if (item is int) {
-                  try {
-                    final part = ugcIntroCtr.videoDetail.value.pages![item];
-                    ugcIntroCtr.onChangeEpisode(part);
-                    SmartDialog.showToast('已跳至第${item + 1}P');
-                  } catch (e) {
-                    if (kDebugMode) debugPrint('$e');
-                    SmartDialog.showToast('跳转失败');
-                  }
-                  onRemoveItem(listData.indexOf(item), item);
-                } else if (item is SegmentModel) {
-                  onSkip(item);
-                  onRemoveItem(listData.indexOf(item), item);
-                }
-              },
-            ),
+            child: switch (item) {
+              SegmentCard() => Obx(() => card(item.text)),
+              SkipCard() => card(item.text),
+              _ => card('上次看到第${(item as int) + 1}P，点击跳转'),
+            },
           ),
         ),
       ),
@@ -2015,11 +2087,7 @@ class VideoDetailController extends GetxController
   bool onSkipSegment() {
     try {
       if (plPlayerController.enableBlock) {
-        if (listData.lastOrNull case final SegmentModel item) {
-          onSkip(item);
-          onRemoveItem(listData.indexOf(item), item);
-          return true;
-        }
+        return onSkipShortcut();
       }
     } catch (e, s) {
       Utils.reportError(e, s);

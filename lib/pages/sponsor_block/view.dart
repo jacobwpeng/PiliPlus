@@ -1,13 +1,23 @@
+import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
 import 'package:PiliPlus/common/widgets/pair.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
+import 'package:PiliPlus/common/widgets/video_card/cover_label.dart';
 import 'package:PiliPlus/common/widgets/view_sliver_safe_area.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/sponsor_block.dart';
 import 'package:PiliPlus/http/sponsor_block_api.dart';
+import 'package:PiliPlus/http/sponsor_block_router.dart';
+import 'package:PiliPlus/models/common/sponsor_block/danmaku_skip_mode.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
+import 'package:PiliPlus/models_new/sponsor_block/block_server.dart';
 import 'package:PiliPlus/models_new/sponsor_block/user_info.dart';
 import 'package:PiliPlus/pages/setting/slide_color_picker.dart';
+import 'package:PiliPlus/pages/setting/widgets/popup_item.dart';
+import 'package:PiliPlus/pages/sponsor_block/promo_settings_page.dart';
+import 'package:PiliPlus/pages/sponsor_block/setting_tiles.dart';
+import 'package:PiliPlus/pages/sponsor_block/uploader_rules_page.dart';
+import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/filtering_text.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
@@ -329,6 +339,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                     Get.back();
                     _blockServer = SponsorBlockApi.server;
                     setting.delete(SettingBoxKey.blockServer);
+                    SponsorBlock.clearCache();
                     _checkServerStatus();
                     _getUserInfo();
                     (context as Element).markNeedsBuild();
@@ -347,6 +358,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                     Get.back();
                     _blockServer = _textController.text;
                     setting.put(SettingBoxKey.blockServer, _blockServer);
+                    SponsorBlock.clearCache();
                     _checkServerStatus();
                     _getUserInfo();
                     (context as Element).markNeedsBuild();
@@ -494,6 +506,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             child: _blockUserInfo(theme, titleStyle, subTitleStyle),
           ),
           dividerL,
+          ..._sections(context, dividerL, divider),
+          dividerL,
           SliverList.separated(
             itemCount: _blockSettings.length,
             itemBuilder: (context, index) =>
@@ -508,6 +522,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           SliverToBoxAdapter(
             child: _blockServerItem(theme, titleStyle, subTitleStyle),
           ),
+          sliverDivider,
+          SliverToBoxAdapter(child: _mirrorsItem()),
           dividerL,
           SliverToBoxAdapter(child: _aboutItem(titleStyle, subTitleStyle)),
           dividerL,
@@ -515,6 +531,261 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         ],
       ),
     );
+  }
+
+  /// 精彩时刻是一个点、AIGC 只标记整个视频，都没有「跳过」可言
+  static String _skipLabel(SegmentType type, SkipType skipType) =>
+      switch ((type, skipType)) {
+        (.poi_highlight, .alwaysSkip) => '自动跳转',
+        (.poi_highlight, .skipOnce || .skipManually) => '显示跳转按钮',
+        (.aigc, != .disable) => '显示标签',
+        _ => skipType.label,
+      };
+
+  static bool _canChoose(SegmentType type, SkipType skipType) => switch (type) {
+    .poi_highlight => skipType != .skipManually,
+    .aigc => skipType == .skipOnce || skipType == .disable,
+    _ => true,
+  };
+
+  List<Widget> _sections(
+    BuildContext context,
+    Widget dividerL,
+    Widget divider,
+  ) {
+    void putDouble(String key, double value) => setting.put(key, value);
+    Widget section(List<Widget> children) => SliverList.separated(
+      itemCount: children.length,
+      itemBuilder: (_, index) => children[index],
+      separatorBuilder: (_, _) => divider,
+    );
+    return [
+      section([
+        BlockSwitchTile.setting(
+          title: '用快进代替跳过',
+          subtitle: '高倍速放完片段，然后恢复原来的倍速',
+          settingKey: SettingBoxKey.blockSpeedUp,
+          value: Pref.blockSpeedUp,
+        ),
+        BlockNumberTile(
+          title: '快进倍速',
+          subtitle: 'iOS 系统播放器最高 2 倍，已缓存的视频最高 3 倍',
+          value: Pref.blockSpeedUpRate,
+          min: 1.1,
+          max: 16,
+          unit: '倍',
+          onChanged: (v) => putDouble(SettingBoxKey.blockSpeedUpRate, v),
+        ),
+        BlockSwitchTile.setting(
+          title: '静音片段',
+          subtitle: '标注为静音的片段只关掉声音，不跳过画面。关闭后忽略这类片段',
+          settingKey: SettingBoxKey.blockMute,
+          value: Pref.blockMute,
+        ),
+        BlockNumberTile(
+          title: '跳过前提示',
+          subtitle: '提前几秒显示卡片，点一下就不跳过这一次',
+          value: Pref.blockPreviewLead,
+          min: 0,
+          max: 30,
+          unit: '秒',
+          zeroLabel: '不提示',
+          onChanged: (v) => putDouble(SettingBoxKey.blockPreviewLead, v),
+        ),
+        BlockSwitchTile.setting(
+          title: '跳过后显示撤销卡片',
+          subtitle: '点一下回到片段开头。开启后代替跳过 Toast',
+          settingKey: SettingBoxKey.blockUndoCard,
+          value: Pref.blockUndoCard,
+        ),
+        BlockNumberTile(
+          title: '卡片停留时间',
+          value: Pref.blockCardDuration,
+          min: 1,
+          max: 60,
+          unit: '秒',
+          onChanged: (v) => putDouble(SettingBoxKey.blockCardDuration, v),
+        ),
+        BlockSwitchTile.setting(
+          title: '跳过时播放提示音',
+          settingKey: SettingBoxKey.blockSound,
+          value: Pref.blockSound,
+        ),
+      ]),
+      dividerL,
+      section([
+        BlockSwitchTile.setting(
+          title: '拖动到片段里时也跳过',
+          settingKey: SettingBoxKey.blockSkipOnEntry,
+          value: Pref.blockSkipOnEntry,
+        ),
+        BlockSwitchTile.setting(
+          title: '在片段里暂停后改为手动',
+          subtitle: '继续播放时不自动跳过这一次',
+          settingKey: SettingBoxKey.blockResumeManual,
+          value: Pref.blockResumeManual,
+        ),
+        BlockSwitchTile.setting(
+          title: '快进时暂停后改为手动',
+          subtitle: '继续播放时不再快进这一次',
+          settingKey: SettingBoxKey.blockSpeedResumeManual,
+          value: Pref.blockSpeedResumeManual,
+        ),
+        BlockSwitchTile.setting(
+          title: '音乐视频自动跳过所有片段',
+          subtitle: '视频里标注了「非音乐部分」时，其他分类也自动跳过',
+          settingKey: SettingBoxKey.blockMusicAuto,
+          value: Pref.blockMusicAuto,
+        ),
+        BlockSwitchTile.setting(
+          title: '整个视频已标注的分类改为手动',
+          subtitle: '例如整个视频标为恰饭时，里面的恰饭片段不自动跳过',
+          settingKey: SettingBoxKey.blockFullManual,
+          value: Pref.blockFullManual,
+        ),
+      ]),
+      dividerL,
+      section([
+        BlockNavTile(
+          title: 'UP主规则',
+          subtitle: '白名单、固定跳过片头',
+          onTap: () => Get.to(() => const UploaderRulesPage()),
+        ),
+        BlockSwitchTile.setting(
+          title: '在封面上显示整个视频的标签',
+          subtitle: '每组卡片会多一次网络请求',
+          settingKey: SettingBoxKey.blockCoverLabel,
+          value: Pref.blockCoverLabel,
+          onChanged: CoverLabel.reload,
+        ),
+        PopupListTile<DanmakuSkipMode>(
+          dense: true,
+          title: const Text('弹幕空降', style: TextStyle(fontSize: 15)),
+          // 和旁边的 ListTile 一样粗细
+          titleStyle: TextTheme.of(context).bodyLarge,
+          value: () => (Pref.blockDmSkip, Pref.blockDmSkip.label),
+          itemBuilder: (_) => enumItemBuilder(DanmakuSkipMode.values),
+          onSelected: (value, setState) => setting
+              .put(SettingBoxKey.blockDmSkip, value.index)
+              .whenComplete(setState),
+        ),
+        BlockNavTile(
+          title: '推广识别',
+          subtitle: '按关键词标记或隐藏带推广的动态、评论',
+          onTap: () => Get.to(() => const PromoSettingsPage()),
+        ),
+        _statsItem(),
+      ]),
+    ];
+  }
+
+  Widget _statsItem() => Builder(
+    builder: (context) => BlockNavTile(
+      title: '本机统计',
+      subtitle:
+          '跳过 ${Pref.blockSkipCount} 个片段，省下 ${DurationUtils.formatDuration(Pref.blockSavedSeconds.round())}。点击清零',
+      onTap: () async {
+        final confirmed = await showConfirmDialog(
+          context: context,
+          title: const Text('清零本机统计？'),
+        );
+        if (!confirmed || !context.mounted) return;
+        await setting.deleteAll(const [
+          SettingBoxKey.blockSkipCount,
+          SettingBoxKey.blockSavedSeconds,
+        ]);
+        (context as Element).markNeedsBuild();
+      },
+    ),
+  );
+
+  Widget _mirrorsItem() => Builder(
+    builder: (context) => BlockNavTile(
+      title: '备用服务器',
+      subtitle: Pref.blockMirrors.isEmpty
+          ? '主服务器连不上时用来读取片段，点击添加'
+          : Pref.blockMirrors.join('\n'),
+      onTap: () => _editMirrors(context),
+    ),
+  );
+
+  Future<void> _editMirrors(BuildContext context) async {
+    SmartDialog.showLoading();
+    final res = await SponsorBlock.getServerList();
+    SmartDialog.dismiss();
+    if (!context.mounted) return;
+    if (!res.isSuccess) SmartDialog.showToast('获取官方服务器清单失败: $res');
+
+    final selected = Pref.blockMirrors.toSet();
+    final main = ServerRouter.normalize(_blockServer);
+    final official = {
+      for (final e in res.dataOrNull ?? const <BlockServer>[])
+        if (e.url != main) e.url: e,
+    };
+    final urls = {...official.keys, ...selected}.toList();
+    await showDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setState) => AlertDialog(
+          contentPadding: const .symmetric(vertical: 12),
+          title: const Text('备用服务器', style: TextStyle(fontSize: 16)),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: .min,
+              children: [
+                for (final url in urls)
+                  CheckboxListTile(
+                    dense: true,
+                    value: selected.contains(url),
+                    title: Text(url),
+                    subtitle: switch (official[url]) {
+                      final e? => Text('官方清单 ${e.region} ${e.owner}'.trim()),
+                      _ => const Text('自己添加'),
+                    },
+                    onChanged: (value) => setState(
+                      () => value! ? selected.add(url) : selected.remove(url),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                final url = await showTextDialog<String>(
+                  context,
+                  title: '服务器地址',
+                  initial: 'https://',
+                  parse: (text) {
+                    final uri = Uri.tryParse(text);
+                    if (uri == null ||
+                        !uri.isScheme('https') ||
+                        uri.host.isEmpty) {
+                      SmartDialog.showToast('请输入 https 开头的地址');
+                      return null;
+                    }
+                    return ServerRouter.normalize(text);
+                  },
+                );
+                if (url == null || !context.mounted) return;
+                setState(() {
+                  if (!urls.contains(url)) urls.add(url);
+                  selected.add(url);
+                });
+              },
+              child: const Text('手动添加'),
+            ),
+            TextButton(onPressed: Get.back, child: const Text('完成')),
+          ],
+        ),
+      ),
+    );
+    await setting.put(
+      SettingBoxKey.blockMirrors,
+      urls.where(selected.contains).toList(),
+    );
+    SponsorBlock.clearCache();
+    if (context.mounted) (context as Element).markNeedsBuild();
   }
 
   Widget _buildItem(
@@ -573,10 +844,11 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                       }
                     },
                     itemBuilder: (context) => SkipType.values
+                        .where((e) => _canChoose(item.first, e))
                         .map(
-                          (item) => PopupMenuItem<SkipType>(
-                            value: item,
-                            child: Text(item.label),
+                          (e) => PopupMenuItem<SkipType>(
+                            value: e,
+                            child: Text(_skipLabel(item.first, e)),
                           ),
                         )
                         .toList(),
@@ -599,7 +871,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                         ),
                         TextSpan(
                           children: [
-                            TextSpan(text: item.second.label),
+                            TextSpan(text: _skipLabel(item.first, item.second)),
                             WidgetSpan(
                               alignment: .middle,
                               child: Icon(

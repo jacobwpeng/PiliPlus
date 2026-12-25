@@ -9,10 +9,20 @@ import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
+import 'package:PiliPlus/pages/sponsor_block/skip_card.dart';
+import 'package:PiliPlus/pages/sponsor_block/skip_runtime.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
+import 'package:PiliPlus/utils/elapsed_time.dart';
+import 'package:PiliPlus/utils/platform_utils.dart';
+import 'package:PiliPlus/utils/skip_rules/danmaku_time.dart';
+import 'package:PiliPlus/utils/skip_rules/engine.dart';
+import 'package:PiliPlus/utils/skip_rules/uploader_rule.dart';
+import 'package:PiliPlus/utils/storage.dart';
+import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
-import 'package:easy_debounce/easy_throttle.dart';
+import 'package:collection/collection.dart' show IterableExtension;
 import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/services.dart' show SystemSound;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
@@ -29,23 +39,54 @@ mixin BlockConfigMixin {
   late final blockSettings = Pref.blockSettings;
   late final enableList = blockSettings
       .where((item) => item.second != SkipType.disable)
-      .map((item) => item.first.name)
+      .map((item) => item.first)
       .toSet();
+
+  late final skipOptions = SkipOptions(
+    policy: PolicySettings(
+      autoSkipOnMusicVideos: Pref.blockMusicAuto,
+      manualSkipOnFullVideo: Pref.blockFullManual,
+      muteSegments: Pref.blockMute,
+    ),
+    speedUp: Pref.blockSpeedUp,
+    speedUpRate: Pref.blockSpeedUpRate,
+    previewLead: Pref.blockPreviewLead,
+    skipOnEntry: Pref.blockSkipOnEntry,
+    resumeAction: Pref.blockResumeManual ? .manual : .resume,
+    speedUpResumeAction: Pref.blockSpeedResumeManual ? .manual : .resume,
+  );
+  late final blockUndoCard = Pref.blockUndoCard;
+  late final blockCardDuration = Duration(
+    milliseconds: (Pref.blockCardDuration * 1000).round(),
+  );
+  late final danmakuSkipMode = Pref.blockDmSkip;
 
   Color _getColor(SegmentType segment) => blockColor[segment.index];
 }
 
-mixin BlockMixin on GetxController {
-  int? _lastBlockPos;
+mixin BlockMixin on GetxController implements SkipHost {
   BlockConfigMixin get blockConfig;
   StreamSubscription<Duration>? _blockListener;
   StreamSubscription<Duration>? get blockListener => _blockListener;
+  StreamSubscription<bool>? _playingListener;
+  Object? _initToken;
   late final List<SegmentModel> _segmentList = <SegmentModel>[];
   late final RxList<Segment> segmentProgressList = <Segment>[].obs;
+  late final SkipRuntime _runtime = SkipRuntime(this, blockConfig.skipOptions);
 
-  Timer? _skipTimer;
   late final listKey = GlobalKey<AnimatedListState>();
   late final List<Object> listData = [];
+
+  /// 卡片的自动消失
+  final Map<Object, Timer> _cardTimers = {};
+
+  /// 关掉或到时间消失的卡片，同一次经过的同一阶段不再显示
+  final Map<String, (int, CardPhase)> _closedCards = {};
+  final Set<int> _danmakuTargets = {};
+
+  /// 用户从弹幕空降返回过，这个视频里不再自动跳
+  bool _danmakuDeclined = false;
+  bool _poiShown = false;
 
   RxString? get videoLabel => null;
   Player? get player;
@@ -63,13 +104,377 @@ mixin BlockMixin on GetxController {
   bool get isFileSource => false;
   late final isBlock = isUgc || !blockConfig.enablePgcSkip;
 
+  /// 能不能显示卡片，不能时用 Toast
+  bool get hasSkipCards => false;
+
+  /// 视频的 UP 主，还没加载出来时为 null
+  int? get uploaderMid => null;
+
+  List<UploaderRule> _uploaderRules = const [];
+
+  UploaderRule? get uploaderRule {
+    if (_uploaderRules.isEmpty) return null;
+    final mid = uploaderMid;
+    if (mid == null) return null;
+    return _uploaderRules.firstWhereOrNull((e) => e.mid == mid);
+  }
+
+  bool get _useUploaderRules => blockConfig.enableSponsorBlock && isUgc;
+
+  Set<String> _hidden = const {};
+
+  // ---------------------------------------------------------------------------
+  // SkipHost
+  // ---------------------------------------------------------------------------
+
+  static const _introId = 'uploader-intro';
+  bool _introDone = false;
+
+  @override
+  List<RuleSegment> get skipSegments => [
+    for (final item in _segmentList)
+      item.toRule(hidden: _hidden.contains(item.uuid)),
+    if (uploaderRule
+        case UploaderRule(
+          :final introSeconds,
+          whitelisted: false,
+        )
+        when introSeconds > 0)
+      RuleSegment(
+        id: _introId,
+        start: 0,
+        end: introSeconds,
+        policy: .auto,
+        onceDone: _introDone,
+      ),
+  ];
+
+  @override
+  Duration get skipPosition => Duration(milliseconds: currPosInMilliseconds);
+
+  @override
+  bool get skipPaused => !(player?.state.playing ?? false);
+
+  @override
+  bool get skipWaiting => player?.state.buffering ?? false;
+
+  @override
+  bool get skipCompleted => player?.state.completed ?? false;
+
+  @override
+  bool get skipDisabled => uploaderRule?.whitelisted ?? false;
+
+  /// 设了 UP 主规则时，等 UP 主信息加载出来再处理；一直没有就不等了
+  ElapsedTime? _holdSince;
+
+  @override
+  bool get skipOnHold {
+    if (!_useUploaderRules || _uploaderRules.isEmpty || uploaderMid != null) {
+      return false;
+    }
+    return (_holdSince ??= ElapsedTime()).elapsed < const Duration(seconds: 6);
+  }
+
+  @override
+  double get skipRate => player?.state.rate ?? 1;
+
+  @override
+  double get skipMaxRate => 16;
+
+  @override
+  bool get skipRateBusy => false;
+
+  double? _volumeBeforeMute;
+
+  @override
+  bool get skipMuted => _volumeBeforeMute != null;
+
+  @override
+  Future<void>? skipSeekTo(Duration position) => onSeek(position);
+
+  @override
+  void skipSetRate(double rate) => player?.setRate(rate);
+
+  @override
+  void skipSetMuted(bool muted) {
+    final player = this.player;
+    if (player == null) return;
+    if (muted) {
+      _volumeBeforeMute = player.state.volume;
+      player.setVolume(0);
+    } else if (_volumeBeforeMute case final volume?) {
+      _volumeBeforeMute = null;
+      // 静音期间用户调过音量就不动
+      if (player.state.volume == 0) player.setVolume(volume);
+    }
+  }
+
+  SegmentModel? _segment(String id) =>
+      _segmentList.firstWhereOrNull((e) => e.id == id);
+
+  String _titleOf(String id) =>
+      id == _introId ? '片头' : _segment(id)?.segmentType.shortTitle ?? '片段';
+
+  @override
+  void onSkipped(RuleSeek seek, double from, {required bool byUser}) {
+    _onApplied(
+      seek.ids,
+      saved: math.max(0, seek.time - from),
+      silent: !byUser && _showsUndo,
+    );
+  }
+
+  @override
+  void onSkipFailed(RuleSeek seek) => _showBlockToast(
+    seek.isUndo ? '跳转失败' : '${_titleOf(seek.ids.first)}片段跳过失败',
+  );
+
+  @override
+  void onSegmentFinished(String id, double saved) =>
+      _onApplied([id], saved: saved, silent: true);
+
+  bool get _showsUndo => hasSkipCards && blockConfig.blockUndoCard;
+
+  /// 片段处理完了。[silent]：不提示，例如已经有能撤销的卡片
+  void _onApplied(
+    List<String> ids, {
+    required double saved,
+    bool silent = false,
+  }) {
+    var isPoi = false;
+    for (final id in ids) {
+      if (id == _introId) {
+        _introDone = true;
+        continue;
+      }
+      final item = _segment(id);
+      if (item == null) continue;
+      item.hasSkipped = true;
+      isPoi |= item.isPoi;
+      if (isBlock && item.uuid.isNotEmpty && Pref.blockTrack) {
+        SponsorBlock.viewedVideoSponsorTime(item.uuid);
+      }
+    }
+    if (isPoi) {
+      _showBlockToast('已跳至精彩时刻');
+      return;
+    }
+    if (saved > 0) {
+      GStorage.setting.putAll({
+        SettingBoxKey.blockSkipCount: Pref.blockSkipCount + ids.length,
+        SettingBoxKey.blockSavedSeconds: Pref.blockSavedSeconds + saved,
+      });
+    }
+    if (Pref.blockSound) {
+      SystemSound.play(PlatformUtils.isMobile ? .click : .alert);
+    }
+    if (!silent && autoPlay && Pref.blockToast) {
+      _showBlockToast('已跳过${ids.map(_titleOf).toSet().join('、')}片段');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 卡片
+  // ---------------------------------------------------------------------------
+
+  @override
+  void onSkipPlan(RulePlan plan) {
+    if (!hasSkipCards) return;
+    _closedCards.removeWhere((id, closed) {
+      final card = plan.cards[id];
+      return card == null || (card.visit, card.phase) != closed;
+    });
+
+    bool visible(String id, RuleCard card) =>
+        !_closedCards.containsKey(id) &&
+        (card.phase != .completed ||
+            (_showsUndo && _segment(id)?.actionType != .mute));
+
+    for (final item in listData.whereType<SegmentCard>().toList()) {
+      final card = plan.cards[item.id];
+      if (card == null || !visible(item.id, card)) {
+        removeCard(item);
+      } else if (card != item.card.value) {
+        final phaseChanged = card.phase != item.phase;
+        item.card.value = card;
+        if (phaseChanged) _startCardTimer(item);
+      }
+    }
+    final shown = {
+      for (final item in listData)
+        if (item is SegmentCard) item.id,
+    };
+    for (final MapEntry(key: id, value: card) in plan.cards.entries) {
+      if (shown.contains(id) || !visible(id, card)) continue;
+      final item = SegmentCard(
+        id,
+        _titleOf(id),
+        card,
+        speedUp: blockConfig.skipOptions.speedUp,
+      );
+      _insertCard(item);
+      _startCardTimer(item);
+    }
+
+    if (plan.poi case final id? when !_poiShown) {
+      _poiShown = true;
+      if (_segment(id) case final segment?) onAddItem(PoiCard(segment));
+    }
+  }
+
+  /// 预告、快进和静音的卡片一直显示到阶段变化，其余的过几秒消失
+  void _startCardTimer(SegmentCard item) {
+    _cardTimers.remove(item)?.cancel();
+    switch (item.phase) {
+      case .preview || .speeding || .muted:
+        break;
+      case .pending || .speedPaused || .completed:
+        _cardTimers[item] = Timer(blockConfig.blockCardDuration, () {
+          _closedCards[item.id] = (item.card.value.visit, item.phase);
+          removeCard(item);
+        });
+    }
+  }
+
+  void _insertCard(Object item) {
+    listData.insert(0, item);
+    listKey.currentState?.insertItem(0);
+  }
+
+  void onAddItem(Object item) {
+    if (listData.contains(item)) return;
+    _insertCard(item);
+    _cardTimers[item] = Timer(
+      blockConfig.blockCardDuration,
+      () => removeCard(item),
+    );
+  }
+
+  void removeCard(Object item) {
+    _cardTimers.remove(item)?.cancel();
+    final index = listData.indexOf(item);
+    if (index == -1) return;
+    listData.removeAt(index);
+    listKey.currentState?.removeItem(
+      index,
+      (context, animation) => buildItem(item, animation),
+    );
+  }
+
+  /// 用户划掉卡片：这一次不再处理
+  void onDismissCard(Object item) {
+    // 一次划动会触发很多次
+    if (!listData.contains(item)) return;
+    if (item is SegmentCard && item.phase != .completed) {
+      _runtime.command(CommandEvent(.dismiss, item.id));
+    } else if (item is SegmentCard) {
+      _closedCards[item.id] = (item.card.value.visit, item.phase);
+    }
+    removeCard(item);
+  }
+
+  void onTapCard(SkipCard item) {
+    switch (item) {
+      case SegmentCard():
+        _runtime.command(item.action);
+      case PoiCard(:final segment):
+        removeCard(item);
+        _runtime.command(CommandEvent(.skip, segment.id));
+      case JumpCard(:final target, :final isBack):
+        removeCard(item);
+        final from = _seconds(skipPosition);
+        onSeek(_duration(target));
+        if (isBack) {
+          _danmakuDeclined = true;
+        } else {
+          onAddItem(JumpCard(from, isBack: true));
+        }
+    }
+  }
+
+  /// 快捷键：处理最新的一张卡片；刚跳过的则撤销
+  bool onSkipShortcut() {
+    final cards = listData.whereType<SkipCard>();
+    final card = cards.firstWhereOrNull(
+      (e) => e is! SegmentCard || e.phase != .completed,
+    );
+    if (card is SegmentCard) {
+      _runtime.command(CommandEvent(.skip, card.id, forceSeek: true));
+      return true;
+    }
+    final item = card ?? cards.firstOrNull;
+    if (item == null) return false;
+    onTapCard(item);
+    return true;
+  }
+
+  Widget buildItem(Object item, Animation<double> animation) =>
+      const SizedBox.shrink();
+
+  void _clearSkipCards() {
+    listData.whereType<SkipCard>().toList().forEach(removeCard);
+    _closedCards.clear();
+    _danmakuTargets.clear();
+    _danmakuDeclined = false;
+    _poiShown = false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 弹幕空降
+  // ---------------------------------------------------------------------------
+
+  static double _seconds(Duration d) => d.inMilliseconds / 1000;
+  static Duration _duration(double seconds) =>
+      Duration(milliseconds: (seconds * 1000).round());
+
+  /// 屏幕上出现了一条弹幕，里面写了时间就给出跳转
+  void onDanmakuShown(String text) {
+    final mode = blockConfig.danmakuSkipMode;
+    if (mode == .off || !blockConfig.enableSponsorBlock || skipDisabled) {
+      return;
+    }
+    final now = _seconds(skipPosition);
+    final target = DanmakuTime.parseTarget(text, now);
+    final duration = (timeLength ?? 0) / 1000;
+    if (target == null || target < now + 5 || target > duration) return;
+    // 附近已经有标注的片段，以标注为准
+    if (_segmentList.any(
+      (e) =>
+          !e.isFull &&
+          !e.isPoi &&
+          e.segment.$1 <= (now + 5) * 1000 &&
+          e.segment.$2 >= (now - 5) * 1000,
+    )) {
+      return;
+    }
+    // 热门视频里会同时飘过很多不同的时间，一次只给一个，也不连着跳
+    if (listData.any((e) => e is JumpCard)) return;
+    // 很多人会发同一个时间，差一两秒的也算
+    if (_danmakuTargets.any((e) => (e - target).abs() <= 3)) return;
+    _danmakuTargets.add(target.round());
+    if (mode == .auto && !_danmakuDeclined) {
+      onSeek(_duration(target));
+      _showBlockToast('弹幕空降至 ${DurationUtils.formatDuration(target.round())}');
+      if (hasSkipCards) onAddItem(JumpCard(now, isBack: true));
+    } else if (hasSkipCards) {
+      onAddItem(JumpCard(target));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 数据和监听
+  // ---------------------------------------------------------------------------
+
   Future<void> querySponsorBlock({
     required String bvid,
     required int cid,
   }) async {
     resetBlock();
 
+    final generation = _generation;
     final result = await SponsorBlock.getSkipSegments(bvid: bvid, cid: cid);
+    // 等的时候换了视频
+    if (generation != _generation) return;
     switch (result) {
       case Success<List<SegmentItemModel>>(:final response):
         handleSBData(response);
@@ -81,55 +486,47 @@ mixin BlockMixin on GetxController {
     }
   }
 
+  /// 换视频时加一，之前发出的请求作废
+  int _generation = 0;
+
+  bool get _hasRules => _segmentList.isNotEmpty || _uploaderRules.isNotEmpty;
+
   Future<void> initSkip() async {
     if (isClosed) return;
-    if (_segmentList.isNotEmpty) {
-      _blockListener?.cancel();
+    if (_useUploaderRules && _uploaderRules.isEmpty) {
+      _uploaderRules = Pref.blockUploaderRules;
+    }
+    if (_hasRules) {
+      cancelBlockListener();
+      final token = _initToken = Object();
       await bufferStream?.first;
-      if (isClosed) return;
-      _blockListener = positionStream?.listen(_onPosChanged);
+      if (isClosed || token != _initToken) return;
+      _blockListener = positionStream?.listen(_runtime.onPosition);
+      listenPlaying();
     }
   }
 
-  void _onPosChanged(Duration position) {
-    final currentPos = position.inSeconds;
-    if (currentPos != _lastBlockPos) {
-      _lastBlockPos = currentPos;
-      final msPos = position.inMilliseconds;
-      for (SegmentModel item in _segmentList) {
-        // if (kDebugMode) {
-        //   debugPrint(
-        //       '${position.inSeconds},,${item.segment.first},,${item.segment.second},,${item.skipType.name},,${item.hasSkipped}');
-        // }
-        if (msPos >= item.segment.$1 && msPos < item.segment.$2) {
-          switch (item.skipType) {
-            case SkipType.alwaysSkip:
-              onSkip(item);
-              break;
-            case SkipType.skipOnce:
-              if (!item.hasSkipped) {
-                item.hasSkipped = true;
-                onSkip(item);
-              }
-              break;
-            case SkipType.skipManually:
-              if (!item.hasSkipped) {
-                item.hasSkipped = true;
-                onAddItem(item);
-              }
-              break;
-            default:
-              break;
-          }
-          break;
-        } else {
-          switch (item.skipType) {
-            case .skipManually:
-              item.hasSkipped = false;
-            default:
-          }
-        }
-      }
+  /// 播放、暂停时通知 [onPlayingChanged]
+  void listenPlaying() {
+    _playingListener ??= player?.stream.playing.listen(
+      (_) => onPlayingChanged(),
+    );
+  }
+
+  void unlistenPlaying() {
+    _playingListener?.cancel();
+    _playingListener = null;
+  }
+
+  void onPlayingChanged() => _runtime.onStatus();
+
+  /// UP 主规则改了
+  void onUploaderRulesChanged() {
+    _uploaderRules = _useUploaderRules ? Pref.blockUploaderRules : const [];
+    if (_blockListener == null) {
+      initSkip();
+    } else {
+      _runtime.onData();
     }
   }
 
@@ -138,34 +535,40 @@ mixin BlockMixin on GetxController {
 
     if (list.isNotEmpty) {
       try {
-        final duration = list.first.videoDuration ?? timeLength!;
-        // segmentList
-        _segmentList.addAll(
-          list
-              .where(
-                (item) =>
-                    blockConfig.enableList.contains(item.category) &&
-                    item.segment[1] >= item.segment[0],
-              )
-              .map(
-                (item) {
-                  final segmentModel = SegmentModel.fromItemModel(
-                    item,
-                    isBlock ? blockConfig : null,
-                  );
-                  if (segmentModel.segment == const (0, 0)) {
-                    videoLabel?.value +=
-                        '${videoLabel!.value.isNotEmpty ? '/' : ''}${segmentModel.segmentType.title}';
-                  }
-
-                  return segmentModel;
-                },
-              ),
-        );
+        _hidden = Pref.blockHidden.toSet();
+        final known = {
+          for (final e in _segmentList)
+            if (e.uuid.isNotEmpty) e.uuid,
+        };
+        final added = <SegmentModel>[];
+        for (final item in list) {
+          final type = SegmentType.tryParse(item.category);
+          if (type == null ||
+              !blockConfig.enableList.contains(type) ||
+              item.segment[1] < item.segment[0] ||
+              known.contains(item.uuid)) {
+            continue;
+          }
+          final segmentModel = SegmentModel.fromItemModel(
+            item,
+            isBlock ? blockConfig : null,
+            index: _segmentList.length + added.length,
+          );
+          if (segmentModel.isFull) {
+            videoLabel?.value +=
+                '${videoLabel!.value.isNotEmpty ? '/' : ''}${SegmentType.titleOf(item.category)}';
+          }
+          added.add(segmentModel);
+        }
+        _segmentList.addAll(added);
 
         // _segmentProgressList
+        final videoDuration = list.first.videoDuration;
+        final duration = videoDuration != null && videoDuration > 0
+            ? videoDuration
+            : timeLength!;
         segmentProgressList.addAll(
-          _segmentList.map((e) {
+          added.map((e) {
             double start = (e.segment.$1 / duration).clamp(0.0, 1.0);
             double end = (e.segment.$2 / duration).clamp(0.0, 1.0);
             return Segment(
@@ -176,7 +579,9 @@ mixin BlockMixin on GetxController {
           }),
         );
 
-        if (_blockListener == null && (autoPlay || preInitPlayer)) {
+        if (_blockListener != null) {
+          _runtime.onData();
+        } else if (autoPlay || preInitPlayer) {
           initSkip();
         }
       } catch (e) {
@@ -185,72 +590,22 @@ mixin BlockMixin on GetxController {
     }
   }
 
-  void onAddItem(Object item) {
-    if (listData.contains(item)) return;
-    listData.insert(0, item);
-    listKey.currentState?.insertItem(0);
-    _skipTimer ??= Timer.periodic(const Duration(seconds: 4), (_) {
-      if (listData.isNotEmpty) {
-        onRemoveItem(listData.length - 1, listData.last);
-      }
-    });
-  }
-
-  void onRemoveItem(int index, Object item) {
-    EasyThrottle.throttle(
-      'onRemoveItem',
-      const Duration(milliseconds: 500),
-      () {
-        try {
-          listData.removeAt(index);
-          if (listData.isEmpty) {
-            _stopSkipTimer();
-          }
-          listKey.currentState?.removeItem(
-            index,
-            (context, animation) => buildItem(item, animation),
-          );
-        } catch (_) {}
-      },
-    );
-  }
-
-  Widget buildItem(Object item, Animation<double> animation) =>
-      throw UnimplementedError();
-
-  void _stopSkipTimer() {
-    if (_skipTimer != null) {
-      _skipTimer!.cancel();
-      _skipTimer = null;
-    }
-  }
-
   Future<void>? onSeek(Duration duration);
 
-  void _skipToast(SegmentModel item) {
-    if (autoPlay && Pref.blockToast) {
-      _showBlockToast('已跳过${item.segmentType.shortTitle}片段');
-    }
-    if (isBlock && Pref.blockTrack) {
-      SponsorBlock.viewedVideoSponsorTime(item.uuid);
-    }
-  }
-
+  /// 从片段列表里跳过或跳到一个片段
   Future<void> onSkip(SegmentModel item, {bool isSkip = true}) async {
+    if (isSkip && _blockListener != null) {
+      _runtime.command(CommandEvent(.skip, item.id, forceSeek: true));
+      return;
+    }
     try {
       await onSeek(Duration(milliseconds: item.segment.$2));
-      if (isSkip) {
-        _skipToast(item);
-      } else {
-        _showBlockToast('已跳至${item.segmentType.shortTitle}');
-      }
+      _showBlockToast(
+        '${isSkip ? '已跳过' : '已跳至'}${item.segmentType.shortTitle}',
+      );
     } catch (e) {
       if (kDebugMode) debugPrint('failed to skip: $e');
-      if (isSkip) {
-        _showBlockToast('${item.segmentType.shortTitle}片段跳过失败');
-      } else {
-        _showBlockToast('跳转失败');
-      }
+      _showBlockToast('跳转失败');
     }
   }
 
@@ -259,6 +614,18 @@ mixin BlockMixin on GetxController {
       msg,
       alignment: isFullScreen ? const Alignment(0, 0.7) : null,
     );
+  }
+
+  /// 点过反对票的片段在本机不再处理
+  void _setHidden(String uuid, bool hidden) {
+    if (uuid.isEmpty) return;
+    final list = Pref.blockHidden.toList()..remove(uuid);
+    if (hidden) list.add(uuid);
+    // 只留最近的，免得一直变大
+    if (list.length > 1000) list.removeRange(0, list.length - 1000);
+    GStorage.setting.put(SettingBoxKey.blockHidden, list);
+    _hidden = list.toSet();
+    if (_blockListener != null) _runtime.onData();
   }
 
   void _showVoteDialog(SegmentModel segment) {
@@ -294,10 +661,17 @@ mixin BlockMixin on GetxController {
     );
   }
 
-  void _doVote(String uuid, int type) => SponsorBlock.voteOnSponsorTime(
-    uuid: uuid,
-    type: type,
-  ).then((i) => SmartDialog.showToast(i.isSuccess ? '投票成功' : '投票失败: $i'));
+  Future<void> _doVote(String uuid, int type) async {
+    final res = await SponsorBlock.voteOnSponsorTime(uuid: uuid, type: type);
+    if (res.isSuccess) _setHidden(uuid, type == 0);
+    SmartDialog.showToast(
+      !res.isSuccess
+          ? '投票失败: $res'
+          : type == 0
+          ? '投票成功，以后不再处理这个片段'
+          : '投票成功',
+    );
+  }
 
   void _showCategoryDialog(SegmentModel segment) {
     showDialog(
@@ -306,6 +680,7 @@ mixin BlockMixin on GetxController {
         clipBehavior: .hardEdge,
         contentPadding: const .symmetric(vertical: 10),
         children: SegmentType.values
+            .where((e) => e.toActionType.contains(segment.actionType))
             .map(
               (item) => ListTile(
                 dense: true,
@@ -360,7 +735,7 @@ mixin BlockMixin on GetxController {
               (item) => ListTile(
                 onTap: () {
                   Get.back();
-                  if (isBlock) {
+                  if (isBlock && item.uuid.isNotEmpty) {
                     _showVoteDialog(item);
                   }
                 },
@@ -381,7 +756,7 @@ mixin BlockMixin on GetxController {
                         style: const TextStyle(fontSize: 14, height: 1),
                       ),
                       TextSpan(
-                        text: ' ${item.segmentType.title}',
+                        text: ' ${SegmentType.titleOf(item.category)}',
                         style: const TextStyle(fontSize: 14, height: 1),
                       ),
                     ],
@@ -396,7 +771,14 @@ mixin BlockMixin on GetxController {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      item.skipType.label,
+                      _hidden.contains(item.uuid)
+                          ? '已隐藏'
+                          : item.isFull
+                          ? '整个视频'
+                          : item.actionType == .mute &&
+                                item.skipType != .showOnly
+                          ? '静音'
+                          : item.skipType.label,
                       style: const TextStyle(fontSize: 13),
                     ),
                     if (item.segment.$2 != 0)
@@ -441,37 +823,43 @@ mixin BlockMixin on GetxController {
   }
 
   void cancelBlockListener() {
-    if (_blockListener != null) {
-      _blockListener!.cancel();
-      _blockListener = null;
-    }
+    _initToken = null;
+    _blockListener?.cancel();
+    _blockListener = null;
+    unlistenPlaying();
+    // 不再监听就没人能恢复倍速和静音了
+    _runtime.release();
   }
 
   void resetBlock() {
+    _generation++;
     cancelBlockListener();
-    _lastBlockPos = null;
+    _runtime.reset();
+    _clearSkipCards();
+    _holdSince = null;
+    _introDone = false;
     videoLabel?.value = '';
     _segmentList.clear();
     segmentProgressList.clear();
   }
 
+  /// 从 [pos]（毫秒）开始播时，开头连着的片段直接跳过，返回真正开始的位置
   Duration? getFirstSegment([int pos = 0]) {
-    for (var i in _segmentList..sort()) {
-      final (start, end) = i.segment;
-      if (start == end) {
-        continue;
-      } else if (start - pos < 100) {
-        if (switch (i.skipType) {
-          .alwaysSkip => true,
-          .skipOnce => !i.hasSkipped,
-          _ => false,
-        }) {
-          _skipToast(i);
-          i.hasSkipped = true;
-          pos = math.max(pos, i.segment.$2);
-        }
-      } else {
-        break;
+    if (_useUploaderRules) _uploaderRules = Pref.blockUploaderRules;
+    // 还不知道 UP 主是不是在白名单里，播起来以后再处理
+    final onHold =
+        _useUploaderRules && _uploaderRules.isNotEmpty && uploaderMid == null;
+    if (!onHold && !skipDisabled && !blockConfig.skipOptions.speedUp) {
+      final start = pos / 1000;
+      final (:time, :ids) = leadingSkip(
+        skipSegments,
+        policy: blockConfig.skipOptions.policy,
+        from: start,
+      );
+      if (ids.isNotEmpty) {
+        pos = (time * 1000).round();
+        _onApplied(ids, saved: time - start, silent: _showsUndo);
+        _runtime.markApplied(ids);
       }
     }
     if (pos != 0) {
@@ -482,7 +870,10 @@ mixin BlockMixin on GetxController {
 
   @override
   void onClose() {
-    _stopSkipTimer();
+    for (final timer in _cardTimers.values) {
+      timer.cancel();
+    }
+    _cardTimers.clear();
     if (blockConfig.enableBlock) {
       resetBlock();
     }

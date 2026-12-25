@@ -416,6 +416,7 @@ class _PostPanelState extends State<PostPanel>
                       onSelected: (e) {
                         bool flag = false;
                         if (item.category == SegmentType.exclusive_access ||
+                            item.category == SegmentType.aigc ||
                             item.category == SegmentType.poi_highlight) {
                           flag = true;
                         }
@@ -434,6 +435,8 @@ class _PostPanelState extends State<PostPanel>
                             );
                             break;
                           case SegmentType.exclusive_access:
+                          case SegmentType.aigc:
+                            flag = true;
                             PostPanel.updateSegment(
                               isFirst: true,
                               item: item,
@@ -455,6 +458,22 @@ class _PostPanelState extends State<PostPanel>
                           .toList(),
                       getSelectTitle: (category) => category.title,
                     ),
+                    if (item.category == SegmentType.aigc)
+                      PopupMenuText(
+                        title: 'AI 生成的部分',
+                        value: () => item.aigcKind,
+                        onSelected: (e) {
+                          item.aigcKind = e;
+                          return false;
+                        },
+                        itemBuilder: (context) => AigcKind.values
+                            .map(
+                              (e) =>
+                                  PopupMenuItem(value: e, child: Text(e.title)),
+                            )
+                            .toList(),
+                        getSelectTitle: (kind) => kind.title,
+                      ),
                     PopupMenuText(
                       title: '行为类别',
                       value: () => item.actionType,

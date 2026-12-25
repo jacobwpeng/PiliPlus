@@ -2089,6 +2089,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ? systemPlayerFastForwardMaxSpeed
       : systemPlayerMaxSpeed;
 
+  /// 现在这个播放器最高能放多少倍速
+  double get maxPlaybackSpeed => _systemMaxSpeed ?? 16;
+
   double _clampSpeed(double speed) => min(speed, _systemMaxSpeed ?? speed);
 
   /// 倍速菜单里可选的倍速

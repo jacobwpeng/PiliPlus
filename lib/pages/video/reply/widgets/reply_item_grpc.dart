@@ -54,6 +54,7 @@ import 'package:PiliPlus/utils/image_utils.dart';
 import 'package:PiliPlus/utils/ios/native_tab_bar.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
+import 'package:PiliPlus/utils/promo_filter.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
@@ -317,6 +318,21 @@ class ReplyItemGrpc extends StatelessWidget {
                   size: .small,
                   isStack: false,
                   type: .line_primary,
+                  fontSize: 9,
+                  textScaleFactor: 1,
+                ),
+              ),
+              const TextSpan(text: ' ', style: TextStyle(height: 1)),
+            ],
+            if (PromoFilter.replyMode == .mark &&
+                ReplyGrpc.isPromo(replyItem)) ...[
+              const WidgetSpan(
+                alignment: .middle,
+                child: PBadge(
+                  text: '疑似推广',
+                  size: .small,
+                  isStack: false,
+                  type: .line_secondary,
                   fontSize: 9,
                   textScaleFactor: 1,
                 ),

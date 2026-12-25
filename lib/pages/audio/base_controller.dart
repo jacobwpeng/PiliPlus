@@ -294,6 +294,9 @@ mixin BaseAudioController<T>
   int get currPosInMilliseconds => player?.state.position.inMilliseconds ?? 0;
 
   @override
+  void skipSetRate(double rate) => setSpeed(rate);
+
+  @override
   int? get timeLength => player?.state.duration.inMilliseconds ?? 0;
 
   @override

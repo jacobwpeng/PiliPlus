@@ -4,6 +4,7 @@ import 'package:PiliPlus/common/widgets/image/image_save.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/common/widgets/progress_bar/video_progress_indicator.dart';
 import 'package:PiliPlus/common/widgets/stat/stat.dart';
+import 'package:PiliPlus/common/widgets/video_card/cover_label.dart';
 import 'package:PiliPlus/common/widgets/video_popup_menu.dart';
 import 'package:PiliPlus/http/search.dart';
 import 'package:PiliPlus/models/horizontal_video_model.dart';
@@ -63,6 +64,7 @@ class VideoCardH extends StatelessWidget {
                         height: 100,
                         src: videoItem.cover,
                       ),
+                      if (CoverLabel.enabled) CoverLabel(bvid: videoItem.bvid),
                       if (videoItem.badge case final badge?)
                         PBadge(
                           text: badge,

@@ -1285,6 +1285,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
                           playerController: plPlayerController!,
                           isFullScreen: plPlayerController!.isFullScreen.value,
                           isFileSource: videoDetailController.isFileSource,
+                          onShown: videoDetailController.onDanmakuShown,
                         ),
                       ),
                     ),
@@ -1676,7 +1677,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
             left: 16,
             top: 0,
             bottom: 0,
-            width: MediaQuery.textScalerOf(context).scale(120),
+            width: MediaQuery.textScalerOf(context).scale(180),
             child: PlayerMenuLayout(
               isFullScreen: isFullScreen,
               child: AnimatedList(

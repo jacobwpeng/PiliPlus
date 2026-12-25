@@ -5,6 +5,7 @@ import 'package:PiliPlus/grpc/grpc_req.dart';
 import 'package:PiliPlus/grpc/url.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/utils/global_data.dart';
+import 'package:PiliPlus/utils/promo_filter.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:fixnum/fixnum.dart';
 
@@ -101,8 +102,16 @@ abstract final class ReplyGrpc {
         _blockReplyAtCount(reply) ||
         _blockAtOnlyReply(reply) ||
         (antiGoodsReply && _needRemoveGoodGrpc(reply)) ||
-        (enableFilter && replyRegExp.hasMatch(reply.content.message));
+        (enableFilter && replyRegExp.hasMatch(reply.content.message)) ||
+        (PromoFilter.replyMode == .hide && isPromo(reply));
   }
+
+  static final _promo = Expando<bool>();
+
+  static bool isPromo(ReplyInfo reply) => _promo[reply] ??= PromoFilter.match(
+    reply.content.message,
+    mid: reply.mid.toInt(),
+  ).isNotEmpty;
 
   static Future<LoadingState<MainListReply>> mainList({
     required int type,

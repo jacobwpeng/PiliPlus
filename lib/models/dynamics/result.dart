@@ -10,6 +10,7 @@ import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/parse_bool.dart';
 import 'package:PiliPlus/utils/parse_int.dart';
 import 'package:PiliPlus/utils/parse_string.dart';
+import 'package:PiliPlus/utils/promo_filter.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 
 class DynamicsDataModel {
@@ -26,6 +27,22 @@ class DynamicsDataModel {
         (opus?.summary?.text ?? '') +
         (moduleDynamic?.desc?.text ?? '') +
         _getArcTitle(moduleDynamic?.major);
+  }
+
+  /// 命中推广关键词时标记，返回要不要隐藏
+  static bool _checkPromo(DynamicItemModel item) {
+    final mid = item.modules.moduleAuthor?.mid;
+    final hits = {
+      ...PromoFilter.match(_getMatchText(item), mid: mid),
+      if (item.orig case final orig?)
+        ...PromoFilter.match(
+          _getMatchText(orig),
+          mid: orig.modules.moduleAuthor?.mid,
+        ),
+    };
+    if (hits.isEmpty) return false;
+    item.promoHits = hits;
+    return PromoFilter.dynMode == .hide;
   }
 
   static String _getArcTitle(DynamicMajorModel? major) {
@@ -78,6 +95,9 @@ class DynamicsDataModel {
             continue;
           }
         }
+        if (PromoFilter.dynMode != .off && _checkPromo(item)) {
+          continue;
+        }
         if (filterBan &&
             tempBannedList!.contains(item.modules.moduleAuthor?.mid)) {
           continue;
@@ -106,6 +126,9 @@ class DynamicItemModel {
   bool? visible;
 
   late bool linkFolded = false;
+
+  /// 命中的推广关键词
+  Set<String>? promoHits;
 
   // opus
   Fallback? fallback;

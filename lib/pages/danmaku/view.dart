@@ -18,6 +18,9 @@ class PlDanmaku extends StatefulWidget {
   final bool isFullScreen;
   final bool isFileSource;
 
+  /// 屏幕上出现了一条弹幕
+  final ValueChanged<String>? onShown;
+
   const PlDanmaku({
     super.key,
     required this.cid,
@@ -25,6 +28,7 @@ class PlDanmaku extends StatefulWidget {
     this.isPipMode = false,
     required this.isFullScreen,
     required this.isFileSource,
+    this.onShown,
   });
 
   @override
@@ -134,6 +138,7 @@ class _PlDanmakuState extends State<PlDanmaku> {
             );
           } catch (_) {}
         } else {
+          widget.onShown?.call(e.content);
           _controller!.addDanmaku(
             DanmakuContentItem(
               e.content,

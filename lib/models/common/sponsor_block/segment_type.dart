@@ -112,6 +112,14 @@ enum SegmentType {
     Color(0xFFe53935),
     [ActionType.mute],
   ),
+  // 只能加在最后：设置按下标保存
+  aigc(
+    'AIGC内容',
+    'AIGC',
+    '仅用于对整个视频进行标记。适用于配音、文案或画面由 AI 生成的视频，不用于标记视频中的片段。',
+    Color(0xFF7c4dff),
+    [ActionType.full],
+  ),
   ;
 
   /// from https://github.com/hanydd/BilibiliSponsorBlock/blob/master/public/_locales/zh_CN/messages.json
@@ -128,6 +136,41 @@ enum SegmentType {
     this.color,
     this.toActionType,
   );
+
+  /// 服务器上的类别名。AIGC 在服务器上分成配音、文案等几项，这里共用一组设置
+  static SegmentType? tryParse(String category) =>
+      AigcKind.tryParse(category) != null
+      ? aigc
+      : category == aigc.name
+      ? null
+      : values.asNameMap()[category];
+
+  /// 标题，AIGC 会带上具体是哪一项
+  static String titleOf(String category) => switch (AigcKind.tryParse(
+    category,
+  )) {
+    final kind? => '${aigc.shortTitle}${kind.title}',
+    _ => tryParse(category)?.title ?? category,
+  };
+
+  String apiName(AigcKind kind) => this == aigc ? kind.apiName : name;
+}
+
+enum AigcKind {
+  overall('整体'),
+  voiceover('配音'),
+  script('文案'),
+  video('视频'),
+  ;
+
+  final String title;
+  const AigcKind(this.title);
+
+  String get apiName => 'aigc_$name';
+
+  static AigcKind? tryParse(String category) => category.startsWith('aigc_')
+      ? values.asNameMap()[category.substring(5)]
+      : null;
 }
 
 // List<SegmentType> _actionType2SegmentType(ActionType actionType) {

@@ -23,6 +23,7 @@ import 'package:PiliPlus/pages/setting/models/play_settings.dart'
     show showPlayerVolumeDialog;
 import 'package:PiliPlus/pages/setting/widgets/cdn_select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/popup_item.dart';
+import 'package:PiliPlus/pages/sponsor_block/video_panel.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/local/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
@@ -352,6 +353,23 @@ class HeaderControlState extends State<HeaderControl>
                     title: const Text('重载视频', style: titleStyle),
                   ),
                 ],
+                if (plPlayerController.enableSponsorBlock)
+                  ListTile(
+                    dense: true,
+                    onTap: () {
+                      Get.back();
+                      showBlockVideoPanel(this.context, videoDetailCtr);
+                    },
+                    leading: const Icon(
+                      CustomIcons.shield_play_arrow,
+                      size: 20,
+                    ),
+                    title: const Text('空降助手', style: titleStyle),
+                    subtitle: Text(
+                      'UP主白名单、固定片头、搬运视频',
+                      style: subTitleStyle,
+                    ),
+                  ),
                 PopupListTile<SuperResolutionType>(
                   dense: true,
                   leading: const Icon(

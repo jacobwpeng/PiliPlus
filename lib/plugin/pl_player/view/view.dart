@@ -66,6 +66,7 @@ import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/mobile_observer.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
+import 'package:PiliPlus/utils/skip_rules/danmaku_time.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/utils.dart';
@@ -2243,6 +2244,19 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     if (_timeRegExp.firstMatch(data) case final timeStr?) {
       final offset = DurationUtils.parseDuration(timeStr.group(0));
       if (0 < offset &&
+          offset * 1000 < videoDetailController.data.timeLength!) {
+        return offset;
+      }
+    }
+    // 「7分40秒」「右滑3下」等写法，和弹幕空降一起开关
+    if (plPlayerController.enableSponsorBlock &&
+        plPlayerController.danmakuSkipMode != .off) {
+      final offset = DanmakuTime.parseTarget(
+        data,
+        plPlayerController.positionInMilliseconds / 1000,
+      )?.round();
+      if (offset != null &&
+          offset > 0 &&
           offset * 1000 < videoDetailController.data.timeLength!) {
         return offset;
       }

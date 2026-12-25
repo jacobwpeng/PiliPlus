@@ -7,8 +7,14 @@ class PostSegmentModel {
     required this.segment,
     required this.category,
     required this.actionType,
+    this.aigcKind = .overall,
   });
   Pair<double, double> segment;
   SegmentType category;
   ActionType actionType;
+
+  /// 类别是 AIGC 时具体是哪一项
+  AigcKind aigcKind;
+
+  String get apiCategory => category.apiName(aigcKind);
 }
