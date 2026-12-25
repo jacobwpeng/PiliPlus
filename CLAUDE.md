@@ -34,7 +34,7 @@
 
 ## 提交
 
-- 作者统一为 `sssakuya <moe@sssakuya.moe>`。
+- 作者用本机 Git 配置里的身份（Peng Wang），不用原维护者 `sssakuya` 的名义。
 - 备注用中文，第一行带前缀：`功能:`、`修复:`、`同步:`、`文档:`。正文简短说明为什么改。
 - 提交、PR 和评论里都不加 AI 署名（例如 `Co-Authored-By: Claude` 或 “Generated with Claude Code”）。
 
