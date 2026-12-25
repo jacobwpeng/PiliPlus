@@ -46,6 +46,8 @@ class _Server implements HttpClientAdapter {
       await hold?.future;
       if (!fail) answer = {'code': 0, 'data': _playUrl(n)};
     }
+    // 空降助手默认打开，这里没有片段
+    if (options.path.contains('/skipSegments/')) answer = const [];
     return ResponseBody.fromString(
       jsonEncode(answer),
       200,

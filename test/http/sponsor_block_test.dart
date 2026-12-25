@@ -45,6 +45,35 @@ void main() {
     expect(ActionType.tryParse(null), ActionType.skip);
   });
 
+  test('回答的不是列表，或里面有残缺的片段时不出错', () {
+    expect(SponsorBlock.decodeList('<html>请先登录</html>'), isNull);
+    expect(SponsorBlock.decodeList({'code': -1}), isNull);
+    expect(SponsorBlock.decodeList(null), isNull);
+    expect(SponsorBlock.decodeList('[1]'), [1]);
+    expect(
+      SponsorBlock.parseHashSegments(
+        [
+          1,
+          {'videoID': 'BV1'},
+          {
+            'videoID': 'BV1',
+            'segments': [
+              null,
+              <String, dynamic>{'category': 'sponsor'},
+              <String, dynamic>{
+                'category': 'sponsor',
+                'segment': <num>[1],
+              },
+            ],
+          },
+        ],
+        bvid: 'BV1',
+        cid: 1,
+      ),
+      isEmpty,
+    );
+  });
+
   test('整片标签：AIGC 让位给别的标签，不认识的忽略', () {
     final labels = SponsorBlock.parseVideoLabels([
       {

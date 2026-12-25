@@ -16,7 +16,7 @@ import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, visibleForTesting;
 
 /// https://github.com/hanydd/BilibiliSponsorBlock/wiki/API
 abstract final class SponsorBlock {
@@ -65,10 +65,12 @@ abstract final class SponsorBlock {
   /// 换服务器前最多等多久
   static const _tryTimeout = Duration(seconds: 6);
 
-  /// 读取。主服务器连不上时依次试备用服务器
+  /// 读取。主服务器连不上时依次试备用服务器。
+  /// [isList]：正常的回答是列表，不是时也换下一个
   static Future<Response> _get(
     String api, {
     Map<String, dynamic>? queryParameters,
+    bool isList = false,
   }) async {
     final mirrors = Pref.blockMirrors;
     if (mirrors.isEmpty) {
@@ -89,7 +91,8 @@ abstract final class SponsorBlock {
         queryParameters: queryParameters,
         options: _options.copyWith(receiveTimeout: _tryTimeout),
       );
-      if (!ServerRouter.shouldRetry(res.statusCode)) {
+      if (!ServerRouter.shouldRetry(res.statusCode) &&
+          !(isList && res.statusCode == 200 && decodeList(res.data) == null)) {
         router.onSuccess(server);
         return res;
       }
@@ -126,8 +129,21 @@ abstract final class SponsorBlock {
     router.reset();
   }
 
-  static Object? _json(Object? data) =>
-      data is String ? jsonDecode(data) : data;
+  /// 不是 JSON 时返回 null，例如公共 Wi-Fi 的登录页也会回答 200
+  static Object? _json(Object? data) {
+    if (data is! String) return data;
+    try {
+      return jsonDecode(data);
+    } on FormatException {
+      return null;
+    }
+  }
+
+  @visibleForTesting
+  static List? decodeList(Object? data) => switch (_json(data)) {
+    final List list => list,
+    _ => null,
+  };
 
   static Future<Response> _post(
     String api, {
@@ -147,9 +163,9 @@ abstract final class SponsorBlock {
     final prefix = hashPrefix(bvid);
     Response? res;
     final videos = await _segmentCache.get(prefix, () async {
-      res = await _get('${SponsorBlockApi.skipSegments}/$prefix');
+      res = await _get('${SponsorBlockApi.skipSegments}/$prefix', isList: true);
       if (res!.statusCode == 404) return const [];
-      return res!.statusCode == 200 ? _json(res!.data) as List? : null;
+      return res!.statusCode == 200 ? decodeList(res!.data) : null;
     });
     if (videos == null) {
       return res == null ? const Error('请求失败') : _getErrMsg(res!);
@@ -166,13 +182,25 @@ abstract final class SponsorBlock {
     final cidStr = cid.toString();
     return [
       for (final video in videos)
-        if (video is Map && video['videoID'] == bvid)
-          for (final e in video['segments'] as List)
+        if (video
+            case {
+              'videoID': final String id,
+              'segments': final List segments,
+            }
+            when id == bvid)
+          for (final e in segments)
             // 没有 cid 的是旧数据，适用于整个视频
-            if (e['cid'] == null ||
-                e['cid'].toString().isEmpty ||
-                e['cid'].toString() == cidStr)
-              SegmentItemModel.fromJson(e),
+            if (e
+                case {
+                      'segment': [num _, num _],
+                      'category': String _,
+                      'UUID': String _,
+                    } &&
+                    final Map<String, dynamic> item
+                when item['cid'] == null ||
+                    item['cid'].toString().isEmpty ||
+                    item['cid'].toString() == cidStr)
+              SegmentItemModel.fromJson(item),
     ];
   }
 
@@ -180,11 +208,14 @@ abstract final class SponsorBlock {
   static Future<SegmentType?> getVideoLabel(String bvid) async {
     final prefix = hashPrefix(bvid);
     final labels = await _labelCache.get(prefix, () async {
-      final res = await _get('${SponsorBlockApi.videoLabels}/$prefix');
+      final res = await _get(
+        '${SponsorBlockApi.videoLabels}/$prefix',
+        isList: true,
+      );
       if (res.statusCode == 404) return const {};
-      return res.statusCode == 200
-          ? parseVideoLabels(_json(res.data) as List? ?? const [])
-          : null;
+      if (res.statusCode != 200) return null;
+      final list = decodeList(res.data);
+      return list == null ? null : parseVideoLabels(list);
     });
     return switch (labels?[bvid]) {
       final category? => SegmentType.tryParse(category),
@@ -275,7 +306,9 @@ abstract final class SponsorBlock {
       },
     );
     if (res.statusCode == 200) {
-      return Success(UserInfo.fromJson(res.data));
+      if (res.data case final Map<String, dynamic> data) {
+        return Success(UserInfo.fromJson(data));
+      }
     }
     return _getErrMsg(res);
   }
@@ -324,10 +357,11 @@ abstract final class SponsorBlock {
   }) async {
     final res = await _get(
       '${SponsorBlockApi.portVideo}/${hashPrefix(bvid)}',
+      isList: true,
     );
     if (res.statusCode == 404) return const Success(null);
     if (res.statusCode == 200) {
-      if (_json(res.data) case final List list) {
+      if (decodeList(res.data) case final list?) {
         return Success(parsePortVideo(list, bvid: bvid, cid: cid));
       }
     }
